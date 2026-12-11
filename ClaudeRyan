@@ -1,0 +1,1451 @@
+--[[
+  CATALOG HUB  (client-only, run through your executor or as a LocalScript)
+  - Emotes tab : search + play any catalog emote
+  - Packs tab  : search + apply packs, or MIX a single slot (pick a slot chip first)
+  - Favs tab   : your starred emotes/packs (saved to a file if your executor supports writefile)
+  - Mix tab    : see/clear which pack each slot is using
+  - RightCtrl toggles the window
+]]
+
+local AvatarEditorService = game:GetService("AvatarEditorService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- If an older copy of this script is still running, shut it down first
+local ENV = (type(getgenv) == "function" and getgenv()) or shared
+if ENV.CatalogHubCleanup then
+	pcall(ENV.CatalogHubCleanup)
+	ENV.CatalogHubCleanup = nil
+end
+
+local connections = {}
+local function connect(signal, fn)
+	local c = signal:Connect(fn)
+	table.insert(connections, c)
+	return c
+end
+
+for _, name in ipairs({ "CatalogHub", "LiveCatalogAnimTabs" }) do
+	local old = playerGui:FindFirstChild(name)
+	if old then old:Destroy() end
+end
+
+------------------------------------------------------------
+-- THEME + UI HELPERS
+------------------------------------------------------------
+local C = {
+	bg = Color3.fromRGB(16, 16, 22),
+	panel = Color3.fromRGB(25, 25, 35),
+	row = Color3.fromRGB(35, 35, 49),
+	rowHover = Color3.fromRGB(48, 48, 68),
+	accent = Color3.fromRGB(122, 96, 255),
+	accentDim = Color3.fromRGB(66, 55, 140),
+	text = Color3.fromRGB(240, 240, 250),
+	sub = Color3.fromRGB(150, 153, 176),
+	good = Color3.fromRGB(100, 215, 150),
+	danger = Color3.fromRGB(235, 90, 105),
+	star = Color3.fromRGB(255, 205, 80),
+}
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then o.Parent = parent end
+	return o
+end
+
+local function corner(o, r)
+	return make("UICorner", { CornerRadius = UDim.new(0, r) }, o)
+end
+
+local function stroke(o, color, thickness, transparency)
+	return make("UIStroke", {
+		Color = color,
+		Thickness = thickness or 1,
+		Transparency = transparency or 0.5,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, o)
+end
+
+local function setBase(btn, color)
+	btn:SetAttribute("Base", color)
+	btn.BackgroundColor3 = color
+end
+
+local function addHover(btn)
+	btn.MouseEnter:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.1), { BackgroundColor3 = C.rowHover }):Play()
+	end)
+	btn.MouseLeave:Connect(function()
+		local base = btn:GetAttribute("Base")
+		if base then
+			TweenService:Create(btn, TweenInfo.new(0.1), { BackgroundColor3 = base }):Play()
+		end
+	end)
+end
+
+local function button(parent, text, size, position, base)
+	local b = make("TextButton", {
+		Size = size,
+		Position = position or UDim2.new(),
+		Text = text,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		TextColor3 = C.text,
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, parent)
+	corner(b, 7)
+	setBase(b, base or C.row)
+	addHover(b)
+	return b
+end
+
+------------------------------------------------------------
+-- DATA
+------------------------------------------------------------
+local SLOTS = { "idle", "walk", "run", "jump", "fall", "climb", "swim" }
+local SLOT_LABEL = {
+	idle = "Idle", walk = "Walk", run = "Run", jump = "Jump",
+	fall = "Fall", climb = "Climb", swim = "Swim",
+}
+
+local activeTab = "Emotes"
+local targetSlot = "all" -- "all" or one of SLOTS
+local busy = false
+local currentEntries = {}
+local currentSearch = ""
+
+-- mix state
+local packIds = {}   -- slot -> animation id string
+local packNames = {} -- slot -> pack name
+local packSrc = {}   -- slot -> bundle id string
+local packCache = {} -- bundleId -> { slot -> animId }
+
+-- playback state
+local animator = nil
+local activeTrack = nil
+local activeEmoteId = nil
+local trackCache = {}
+local animIdCache = {}
+
+-- favorites
+local FAV_FILE = "CatalogHubFavs.json"
+local favorites = {}
+
+local function loadFavs()
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local ok, data = pcall(function()
+			if isfile(FAV_FILE) then
+				return HttpService:JSONDecode(readfile(FAV_FILE))
+			end
+		end)
+		if ok and type(data) == "table" then
+			favorites = data
+		end
+	end
+end
+
+local function saveFavs()
+	if type(writefile) == "function" then
+		pcall(function()
+			writefile(FAV_FILE, HttpService:JSONEncode(favorites))
+		end)
+	end
+end
+
+local function findFav(kind, id)
+	for i, f in ipairs(favorites) do
+		if f.Kind == kind and tostring(f.Id) == tostring(id) then
+			return i
+		end
+	end
+	return nil
+end
+
+local function toggleFav(entry)
+	local idx = findFav(entry.Kind, entry.Id)
+	if idx then
+		table.remove(favorites, idx)
+	else
+		table.insert(favorites, { Name = entry.Name, Id = entry.Id, Kind = entry.Kind })
+	end
+	saveFavs()
+	return idx == nil
+end
+
+------------------------------------------------------------
+-- PLAYBACK ENGINE
+------------------------------------------------------------
+local startPack, stopPack
+local startHeadSink, stopHeadSink
+local headSinkOn = false
+local headSinkDepth = 0.8
+local headDepthSet = false
+local headRigLabel = "?"
+
+local function bindCharacter(character)
+	if activeTrack then
+		pcall(function() activeTrack:Stop(0) end)
+		activeTrack = nil
+	end
+	activeEmoteId = nil
+	table.clear(trackCache)
+	if stopPack then stopPack() end
+	if stopHeadSink then stopHeadSink() end
+	local hum = character:WaitForChild("Humanoid")
+	animator = hum:WaitForChild("Animator")
+	if next(packIds) and startPack then startPack() end
+	if headSinkOn and startHeadSink then task.spawn(startHeadSink) end
+end
+
+-- catalog emote asset ids are not animation ids: load the asset to read the real one
+local function resolveAnimId(assetId)
+	local key = tostring(assetId)
+	if animIdCache[key] then return animIdCache[key] end
+	local ok, objs = pcall(function()
+		return game:GetObjects("rbxassetid://" .. key)
+	end)
+	if ok and type(objs) == "table" and objs[1] then
+		local root = objs[1]
+		local anim = root:IsA("Animation") and root or root:FindFirstChildWhichIsA("Animation", true)
+		if anim and anim.AnimationId ~= "" then
+			animIdCache[key] = anim.AnimationId
+			return anim.AnimationId
+		end
+	end
+	return nil
+end
+
+local function resolveAnimIds(assetId)
+	local out = {}
+	local ok, objs = pcall(function()
+		return game:GetObjects("rbxassetid://" .. tostring(assetId))
+	end)
+	if ok and type(objs) == "table" and objs[1] then
+		local root = objs[1]
+		if root:IsA("Animation") then
+			if root.AnimationId ~= "" then table.insert(out, root.AnimationId) end
+		else
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("Animation") and d.AnimationId ~= "" then
+					table.insert(out, d.AnimationId)
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function getTrack(animId, priority)
+	if not animator then return nil end
+	local cacheKey = animId .. "|" .. (priority and priority.Name or "Action4")
+	if trackCache[cacheKey] then return trackCache[cacheKey] end
+	local anim = Instance.new("Animation")
+	anim.AnimationId = animId
+	local ok, track = pcall(function()
+		return animator:LoadAnimation(anim)
+	end)
+	anim:Destroy()
+	if not ok or not track then
+		warn("LoadAnimation failed:", animId, track)
+		return nil
+	end
+	track.Priority = priority or Enum.AnimationPriority.Action4
+	trackCache[cacheKey] = track
+	return track
+end
+
+local packTracks = {}
+local packConn = nil
+local packCurrent = nil
+
+stopPack = function()
+	if packConn then
+		packConn:Disconnect()
+		packConn = nil
+	end
+	for _, t in pairs(packTracks) do
+		pcall(function() t:Stop(0.2) end)
+	end
+	table.clear(packTracks)
+	packCurrent = nil
+end
+
+startPack = function()
+	stopPack()
+	if not next(packIds) or not animator then return end
+
+	local character = player.Character
+	local hum = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:WaitForChild("HumanoidRootPart", 5)
+	if not hum or not root then return end
+
+	for slot, id in pairs(packIds) do
+		local track = getTrack(id, Enum.AnimationPriority.Action)
+		if track then
+			track.Looped = (slot ~= "jump")
+			packTracks[slot] = track
+		end
+	end
+
+	packConn = RunService.Heartbeat:Connect(function()
+		if hum.Health <= 0 then return end
+
+		local state = hum:GetState()
+		local vel = root.AssemblyLinearVelocity
+		local speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+		local slot
+
+		if state == Enum.HumanoidStateType.Seated or state == Enum.HumanoidStateType.Dead then
+			slot = nil
+		elseif state == Enum.HumanoidStateType.Climbing then
+			slot = "climb"
+		elseif state == Enum.HumanoidStateType.Swimming then
+			slot = "swim"
+		elseif state == Enum.HumanoidStateType.Jumping then
+			slot = "jump"
+		elseif state == Enum.HumanoidStateType.Freefall then
+			slot = "fall"
+		elseif speed > 0.5 then
+			if packTracks.run and (speed > 12 or not packTracks.walk) then
+				slot = "run"
+			else
+				slot = "walk"
+			end
+		else
+			slot = "idle"
+		end
+
+		-- slot not in the mix: let the default animation handle it
+		if slot and not packTracks[slot] then
+			slot = nil
+		end
+
+		if slot ~= packCurrent then
+			if packCurrent and packTracks[packCurrent] then
+				packTracks[packCurrent]:Stop(0.2)
+			end
+			packCurrent = slot
+			if slot then
+				packTracks[slot]:Play(0.2)
+			end
+		end
+
+		if slot == "walk" or slot == "run" then
+			packTracks[slot]:AdjustSpeed(math.clamp(speed / 14, 0.3, 2))
+		end
+	end)
+end
+
+-- ===== HEAD SINK: pushes the Neck joint down so the head drops into the body =====
+local neckMotor = nil
+local neckOrigC0 = nil
+local headConn = nil
+
+stopHeadSink = function()
+	if headConn then
+		headConn:Disconnect()
+		headConn = nil
+	end
+	if neckMotor and neckMotor.Parent and neckOrigC0 then
+		pcall(function() neckMotor.C0 = neckOrigC0 end)
+	end
+	neckMotor = nil
+	neckOrigC0 = nil
+end
+
+startHeadSink = function()
+	stopHeadSink()
+	local character = player.Character
+	if not character then return false end
+	character:WaitForChild("Head", 5)
+
+	-- 1) a joint literally named Neck (R6 + R15 default)
+	local neck = character:FindFirstChild("Neck", true)
+	if neck and not neck:IsA("JointInstance") then
+		neck = nil
+	end
+
+	-- 2) otherwise: any joint that attaches the Head (ignoring accessory welds)
+	if not neck then
+		local head = character:FindFirstChild("Head", true)
+		if head then
+			for _, d in ipairs(character:GetDescendants()) do
+				if d:IsA("JointInstance") and d.Part1 == head
+					and d.Name ~= "AccessoryWeld"
+					and not (d.Part0 and d.Part0.Name == "Handle") then
+					neck = d
+					break
+				end
+			end
+		end
+	end
+
+	-- 3) still nothing: list every joint so we can see how this character is built
+	if not neck then
+		print("[Hub] no neck found. Character:", character.Name, "| joints:")
+		for _, d in ipairs(character:GetDescendants()) do
+			if d:IsA("JointInstance") then
+				print("[Hub] joint:", d.Name, d.ClassName,
+					d.Part0 and d.Part0.Name or "nil", "->", d.Part1 and d.Part1.Name or "nil")
+			end
+		end
+		return false
+	end
+
+	-- detect the rig from the real joint, not from what the game reports
+	local isR6 = neck.Part0 ~= nil and neck.Part0.Name == "Torso"
+	headRigLabel = isR6 and "R6" or "R15"
+	if not headDepthSet then
+		headSinkDepth = isR6 and 0.9 or 0.6
+	end
+
+	neckMotor = neck
+	neckOrigC0 = neck.C0
+
+	headConn = RunService.Heartbeat:Connect(function()
+		if neckMotor and neckMotor.Parent then
+			neckMotor.C0 = CFrame.new(0, -headSinkDepth, 0) * neckOrigC0
+		end
+	end)
+	return true
+end
+
+-- loads an animation asset and returns every Animation inside it (retries once)
+local function resolveAnimInfos(assetId)
+	local out = {}
+	for attempt = 1, 2 do
+		local ok, objs = pcall(function()
+			return game:GetObjects("rbxassetid://" .. tostring(assetId))
+		end)
+		if ok and type(objs) == "table" and objs[1] then
+			local root = objs[1]
+			if root:IsA("Animation") then
+				if root.AnimationId ~= "" then
+					table.insert(out, { id = root.AnimationId, name = root.Name, root = root.Name })
+				end
+			else
+				for _, d in ipairs(root:GetDescendants()) do
+					if d:IsA("Animation") and d.AnimationId ~= "" then
+						table.insert(out, { id = d.AnimationId, name = d.Name, root = root.Name })
+					end
+				end
+			end
+			if #out > 0 then return out end
+		end
+		if attempt == 1 then task.wait(0.4) end
+	end
+	return out
+end
+
+-- decide which slot a piece of text refers to
+local SLOT_ALIASES = {
+	{ "idle", "idle" }, { "stand", "idle" },
+	{ "walk", "walk" },
+	{ "run", "run" }, { "sprint", "run" },
+	{ "jump", "jump" },
+	{ "fall", "fall" },
+	{ "climb", "climb" },
+	{ "swim", "swim" },
+}
+
+local function matchSlot(text)
+	if type(text) ~= "string" or text == "" then return nil end
+	local t = string.lower(text)
+	-- swim idle is its own slot we don't use
+	if string.find(t, "swim", 1, true) and string.find(t, "idle", 1, true) then
+		return nil
+	end
+	for _, pair in ipairs(SLOT_ALIASES) do
+		if string.find(t, pair[1], 1, true) then
+			return pair[2]
+		end
+	end
+	return nil
+end
+
+-- returns slots table, or nil + reason
+local function getPackSlots(bundleId)
+	local key = tostring(bundleId)
+	if packCache[key] then return packCache[key] end
+
+	local ok, details = pcall(function()
+		return AvatarEditorService:GetItemDetails(bundleId, Enum.AvatarItemType.Bundle)
+	end)
+	if not ok or type(details) ~= "table" or type(details.BundledItems) ~= "table" then
+		return nil, "Couldn't read the pack's contents"
+	end
+
+	local slots = {}
+	local itemCount, resolvedCount = 0, 0
+
+	for _, b in ipairs(details.BundledItems) do
+		if b.Type == "Asset" then
+			itemCount += 1
+			local infos = resolveAnimInfos(b.Id)
+			if #infos > 0 then resolvedCount += 1 end
+
+			local names = {}
+			for _, info in ipairs(infos) do
+				table.insert(names, info.name)
+				local slot = matchSlot(info.name) or matchSlot(info.root) or matchSlot(b.Name)
+				if slot and not slots[slot] then
+					slots[slot] = info.id
+				end
+			end
+			print("[Hub] part:", b.Name, b.Id, "resolved:", #infos, "anims:", table.concat(names, ","))
+		end
+	end
+
+	if not next(slots) then
+		if itemCount == 0 then
+			return nil, "Pack has no animation items"
+		elseif resolvedCount == 0 then
+			return nil, "Couldn't load this pack's animations (" .. itemCount .. " items, none loaded)"
+		else
+			return nil, "Loaded " .. resolvedCount .. "/" .. itemCount .. " items but couldn't tell which slot is which (see F9)"
+		end
+	end
+
+	packCache[key] = slots
+	return slots
+end
+
+------------------------------------------------------------
+-- UI: WINDOW
+------------------------------------------------------------
+local W, H = 400, 540
+
+local gui = make("ScreenGui", {
+	Name = "CatalogHub",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 50,
+}, playerGui)
+
+local window = make("Frame", {
+	Name = "Window",
+	Size = UDim2.fromOffset(W, H),
+	Position = UDim2.fromOffset(40, 90),
+	BackgroundColor3 = C.bg,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+}, gui)
+corner(window, 12)
+stroke(window, C.accent, 1.5, 0.35)
+
+local titleBar = make("Frame", {
+	Name = "TitleBar",
+	Size = UDim2.new(1, 0, 0, 34),
+	BackgroundColor3 = C.panel,
+	BorderSizePixel = 0,
+}, window)
+corner(titleBar, 12)
+make("Frame", {
+	Size = UDim2.new(1, 0, 0, 12),
+	Position = UDim2.new(0, 0, 1, -12),
+	BackgroundColor3 = C.panel,
+	BorderSizePixel = 0,
+}, titleBar)
+make("UIGradient", {
+	Color = ColorSequence.new(C.panel, Color3.fromRGB(40, 33, 78)),
+	Rotation = 0,
+}, titleBar)
+
+make("TextLabel", {
+	Size = UDim2.new(1, -80, 1, 0),
+	Position = UDim2.fromOffset(12, 0),
+	BackgroundTransparency = 1,
+	Text = "Catalog Hub",
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextColor3 = C.text,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+local minBtn = button(titleBar, "–", UDim2.fromOffset(24, 24), UDim2.new(1, -58, 0, 5), C.row)
+local closeBtn = button(titleBar, "×", UDim2.fromOffset(24, 24), UDim2.new(1, -30, 0, 5), C.row)
+minBtn.TextSize = 16
+closeBtn.TextSize = 16
+
+local body = make("Frame", {
+	Name = "Body",
+	Size = UDim2.new(1, 0, 1, -34),
+	Position = UDim2.fromOffset(0, 34),
+	BackgroundTransparency = 1,
+}, window)
+
+-- tabs
+local tabsFrame = make("Frame", {
+	Size = UDim2.new(1, -16, 0, 28),
+	Position = UDim2.fromOffset(8, 6),
+	BackgroundTransparency = 1,
+}, body)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 6),
+}, tabsFrame)
+
+local TAB_NAMES = { "Emotes", "Packs", "Favs", "Mix", "Extras" }
+local tabButtons = {}
+for _, name in ipairs(TAB_NAMES) do
+	local b = button(tabsFrame, name, UDim2.new(0.2, -4.8, 1, 0), nil, C.row)
+	b.Font = Enum.Font.GothamBold
+	tabButtons[name] = b
+end
+
+-- search row
+local searchRow = make("Frame", {
+	Size = UDim2.new(1, -16, 0, 28),
+	Position = UDim2.fromOffset(8, 40),
+	BackgroundTransparency = 1,
+}, body)
+
+local searchBox = make("TextBox", {
+	Size = UDim2.new(1, -64, 1, 0),
+	BackgroundColor3 = C.panel,
+	BorderSizePixel = 0,
+	Text = "",
+	PlaceholderText = "Search...",
+	PlaceholderColor3 = C.sub,
+	TextColor3 = C.text,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ClearTextOnFocus = false,
+}, searchRow)
+corner(searchBox, 7)
+make("UIPadding", { PaddingLeft = UDim.new(0, 10) }, searchBox)
+stroke(searchBox, C.accent, 1, 0.7)
+
+local goBtn = button(searchRow, "Search", UDim2.new(0, 58, 1, 0), UDim2.new(1, -58, 0, 0), C.accent)
+goBtn.Font = Enum.Font.GothamBold
+
+-- slot chips
+local chipsFrame = make("ScrollingFrame", {
+	Size = UDim2.new(1, -16, 0, 24),
+	Position = UDim2.fromOffset(8, 74),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 0,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.X,
+	ScrollingDirection = Enum.ScrollingDirection.X,
+}, body)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 4),
+}, chipsFrame)
+
+local chipButtons = {}
+local CHIP_ORDER = { "all", "idle", "walk", "run", "jump", "fall", "climb", "swim" }
+for _, slot in ipairs(CHIP_ORDER) do
+	local label = slot == "all" and "All" or SLOT_LABEL[slot]
+	local b = button(chipsFrame, label, UDim2.fromOffset(44, 24), nil, C.row)
+	b.TextSize = 11
+	chipButtons[slot] = b
+end
+
+-- list
+local listFrame = make("ScrollingFrame", {
+	Size = UDim2.new(1, -16, 0, 368),
+	Position = UDim2.fromOffset(8, 74),
+	BackgroundColor3 = C.panel,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = C.accent,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, body)
+corner(listFrame, 8)
+make("UIListLayout", { Padding = UDim.new(0, 4) }, listFrame)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 6),
+	PaddingBottom = UDim.new(0, 6),
+	PaddingLeft = UDim.new(0, 6),
+	PaddingRight = UDim.new(0, 10),
+}, listFrame)
+
+-- status + bottom bar
+local statusLabel = make("TextLabel", {
+	Size = UDim2.new(1, -16, 0, 18),
+	Position = UDim2.fromOffset(8, 446),
+	BackgroundTransparency = 1,
+	Text = "Ready",
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextColor3 = C.sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, body)
+
+local function setStatus(text, color)
+	statusLabel.Text = text
+	statusLabel.TextColor3 = color or C.sub
+end
+
+local bottomBar = make("Frame", {
+	Size = UDim2.new(1, -16, 0, 30),
+	Position = UDim2.fromOffset(8, 468),
+	BackgroundTransparency = 1,
+}, body)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 6),
+}, bottomBar)
+
+local prevBtn = button(bottomBar, "‹ Prev", UDim2.new(0.25, -5, 1, 0), nil, C.row)
+local nextBtn = button(bottomBar, "Next ›", UDim2.new(0.25, -5, 1, 0), nil, C.row)
+local stopBtn = button(bottomBar, "Stop Emote", UDim2.new(0.25, -5, 1, 0), nil, C.accentDim)
+local resetBtn = button(bottomBar, "Reset All", UDim2.new(0.25, -5, 1, 0), nil, C.danger)
+stopBtn.Font = Enum.Font.GothamBold
+resetBtn.Font = Enum.Font.GothamBold
+
+-- opener button (shown when the window is hidden)
+local opener = make("TextButton", {
+	Size = UDim2.fromOffset(40, 40),
+	Position = UDim2.new(0, 10, 0.5, -20),
+	Text = "Hub",
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	TextColor3 = C.text,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+	Visible = false,
+}, gui)
+corner(opener, 20)
+setBase(opener, C.accent)
+addHover(opener)
+
+------------------------------------------------------------
+-- UI: DRAGGING
+------------------------------------------------------------
+local dragging = false
+local dragStartPos, windowStartPos
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStartPos = input.Position
+		windowStartPos = window.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStartPos
+		window.Position = UDim2.new(
+			windowStartPos.X.Scale, windowStartPos.X.Offset + delta.X,
+			windowStartPos.Y.Scale, windowStartPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+------------------------------------------------------------
+-- UI: RENDERING
+------------------------------------------------------------
+local refresh
+local showFavs
+
+local function clearList()
+	for _, c in ipairs(listFrame:GetChildren()) do
+		if c:IsA("GuiObject") then
+			c:Destroy()
+		end
+	end
+end
+
+local function isSelected(entry)
+	if entry.Kind == "Emote" then
+		return activeEmoteId == tostring(entry.Id) and activeTrack ~= nil and activeTrack.IsPlaying
+	end
+	for _, src in pairs(packSrc) do
+		if src == tostring(entry.Id) then
+			return true
+		end
+	end
+	return false
+end
+
+local function stopEmote()
+	if activeTrack then
+		pcall(function() activeTrack:Stop(0.15) end)
+	end
+	activeTrack = nil
+	activeEmoteId = nil
+end
+
+local function toggleEmote(entry)
+	if busy then return end
+	local character = player.Character
+	if not character then return end
+	if not animator then bindCharacter(character) end
+
+	local idStr = tostring(entry.Id)
+	if activeTrack and activeEmoteId == idStr and activeTrack.IsPlaying then
+		stopEmote()
+		setStatus("Stopped: " .. tostring(entry.Name))
+		refresh()
+		return
+	end
+
+	busy = true
+	setStatus("Loading " .. tostring(entry.Name) .. "...")
+	local animId = resolveAnimId(entry.Id)
+	local track = animId and getTrack(animId)
+	busy = false
+
+	if not track then
+		setStatus("Couldn't load that emote", C.danger)
+		return
+	end
+
+	if activeTrack then activeTrack:Stop(0.15) end
+	activeTrack = track
+	activeEmoteId = idStr
+	track.Looped = true
+	track:Play(0.15, 1, 1)
+	setStatus("Playing: " .. tostring(entry.Name), C.good)
+	refresh()
+end
+
+local function applyPack(entry)
+	if busy then return end
+	local character = player.Character
+	if not character then return end
+	if not animator then bindCharacter(character) end
+
+	busy = true
+	setStatus("Resolving " .. tostring(entry.Name) .. "...")
+	local okCall, slots, why = pcall(getPackSlots, entry.Id)
+	busy = false
+	if not okCall then
+		why = tostring(slots)
+		slots = nil
+	end
+
+	if not slots or not next(slots) then
+		setStatus(why or "No animations found in that pack", C.danger)
+		return
+	end
+
+	local idStr = tostring(entry.Id)
+
+	if targetSlot == "all" then
+		table.clear(packIds)
+		table.clear(packNames)
+		table.clear(packSrc)
+		local count = 0
+		for slot, id in pairs(slots) do
+			packIds[slot] = id
+			packNames[slot] = entry.Name
+			packSrc[slot] = idStr
+			count += 1
+		end
+		setStatus("Applied: " .. tostring(entry.Name) .. " (" .. count .. " slots)", C.good)
+	else
+		local id = slots[targetSlot]
+		if not id then
+			setStatus(tostring(entry.Name) .. " has no " .. SLOT_LABEL[targetSlot] .. " animation", C.danger)
+			return
+		end
+		packIds[targetSlot] = id
+		packNames[targetSlot] = entry.Name
+		packSrc[targetSlot] = idStr
+		setStatus(SLOT_LABEL[targetSlot] .. " set from " .. tostring(entry.Name), C.good)
+	end
+
+	startPack()
+	refresh()
+end
+
+local function activate(entry)
+	if entry.Kind == "Emote" then
+		toggleEmote(entry)
+	else
+		applyPack(entry)
+	end
+end
+
+local function makeRow(entry)
+	local selected = isSelected(entry)
+
+	local btn = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 40),
+		Text = "",
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, listFrame)
+	corner(btn, 8)
+	setBase(btn, selected and C.accentDim or C.row)
+	addHover(btn)
+	if selected then
+		stroke(btn, C.accent, 1.5, 0)
+	end
+
+	local thumbUrl
+	if entry.Kind == "Pack" then
+		thumbUrl = "rbxthumb://type=BundleThumbnail&id=" .. tostring(entry.Id) .. "&w=150&h=150"
+	else
+		thumbUrl = "rbxthumb://type=Asset&id=" .. tostring(entry.Id) .. "&w=150&h=150"
+	end
+	local img = make("ImageLabel", {
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.fromOffset(6, 5),
+		BackgroundColor3 = C.panel,
+		BorderSizePixel = 0,
+		Image = thumbUrl,
+	}, btn)
+	corner(img, 6)
+
+	make("TextLabel", {
+		Size = UDim2.new(1, -84, 0, 18),
+		Position = UDim2.fromOffset(44, 4),
+		BackgroundTransparency = 1,
+		Text = tostring(entry.Name or "Unnamed"),
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = C.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, btn)
+
+	make("TextLabel", {
+		Size = UDim2.new(1, -84, 0, 14),
+		Position = UDim2.fromOffset(44, 22),
+		BackgroundTransparency = 1,
+		Text = entry.Kind == "Pack" and "Animation pack" or "Emote",
+		Font = Enum.Font.Gotham,
+		TextSize = 10,
+		TextColor3 = C.sub,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, btn)
+
+	local fav = findFav(entry.Kind, entry.Id) ~= nil
+	local star = make("TextButton", {
+		Size = UDim2.fromOffset(28, 28),
+		Position = UDim2.new(1, -34, 0.5, -14),
+		BackgroundTransparency = 1,
+		Text = fav and "★" or "☆",
+		TextSize = 18,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = fav and C.star or C.sub,
+		AutoButtonColor = false,
+	}, btn)
+
+	star.MouseButton1Click:Connect(function()
+		local nowFav = toggleFav(entry)
+		star.Text = nowFav and "★" or "☆"
+		star.TextColor3 = nowFav and C.star or C.sub
+		if activeTab == "Favs" then
+			showFavs(currentSearch)
+		end
+	end)
+
+	btn.MouseButton1Click:Connect(function()
+		activate(entry)
+	end)
+end
+
+local function renderEntries(entries)
+	clearList()
+	if #entries == 0 then
+		make("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 50),
+			BackgroundTransparency = 1,
+			Text = activeTab == "Favs" and "No favorites yet. Tap ☆ on anything to save it."
+				or "Nothing found.",
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			TextColor3 = C.sub,
+			TextWrapped = true,
+		}, listFrame)
+		return
+	end
+	for _, entry in ipairs(entries) do
+		makeRow(entry)
+	end
+end
+
+local function renderMix()
+	clearList()
+	for _, slot in ipairs(SLOTS) do
+		local src = packNames[slot]
+
+		local row = make("Frame", {
+			Size = UDim2.new(1, 0, 0, 40),
+			BorderSizePixel = 0,
+			BackgroundColor3 = src and C.accentDim or C.row,
+		}, listFrame)
+		corner(row, 8)
+
+		local badge = make("TextLabel", {
+			Size = UDim2.fromOffset(30, 30),
+			Position = UDim2.fromOffset(6, 5),
+			BackgroundColor3 = C.panel,
+			BorderSizePixel = 0,
+			Text = string.upper(string.sub(slot, 1, 1)),
+			Font = Enum.Font.GothamBold,
+			TextSize = 14,
+			TextColor3 = src and C.accent or C.sub,
+		}, row)
+		corner(badge, 6)
+
+		make("TextLabel", {
+			Size = UDim2.new(1, -84, 0, 18),
+			Position = UDim2.fromOffset(44, 4),
+			BackgroundTransparency = 1,
+			Text = SLOT_LABEL[slot],
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
+			TextColor3 = C.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+
+		make("TextLabel", {
+			Size = UDim2.new(1, -84, 0, 14),
+			Position = UDim2.fromOffset(44, 22),
+			BackgroundTransparency = 1,
+			Text = src or "Default (Roblox)",
+			Font = Enum.Font.Gotham,
+			TextSize = 10,
+			TextColor3 = C.sub,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row)
+
+		if src then
+			local clear = make("TextButton", {
+				Size = UDim2.fromOffset(28, 28),
+				Position = UDim2.new(1, -34, 0.5, -14),
+				BackgroundTransparency = 1,
+				Text = "X",
+				TextSize = 14,
+				Font = Enum.Font.GothamBold,
+				TextColor3 = C.danger,
+				AutoButtonColor = false,
+			}, row)
+			clear.MouseButton1Click:Connect(function()
+				packIds[slot] = nil
+				packNames[slot] = nil
+				packSrc[slot] = nil
+				startPack()
+				setStatus(SLOT_LABEL[slot] .. " reset to default")
+				renderMix()
+			end)
+		end
+	end
+
+	make("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 44),
+		BackgroundTransparency = 1,
+		Text = "To mix: open Packs, pick a slot chip (Walk, Fall...), then click a pack.",
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextColor3 = C.sub,
+		TextWrapped = true,
+	}, listFrame)
+end
+
+local function renderExtras()
+	clearList()
+
+	local function rowFrame(active)
+		local r = make("Frame", {
+			Size = UDim2.new(1, 0, 0, 40),
+			BorderSizePixel = 0,
+			BackgroundColor3 = active and C.accentDim or C.row,
+		}, listFrame)
+		corner(r, 8)
+		return r
+	end
+
+	local function rowText(parent, title, sub)
+		make("TextLabel", {
+			Size = UDim2.new(1, -110, 0, 18),
+			Position = UDim2.fromOffset(10, 4),
+			BackgroundTransparency = 1,
+			Text = title,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
+			TextColor3 = C.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, parent)
+		make("TextLabel", {
+			Size = UDim2.new(1, -110, 0, 14),
+			Position = UDim2.fromOffset(10, 22),
+			BackgroundTransparency = 1,
+			Text = sub,
+			Font = Enum.Font.Gotham,
+			TextSize = 10,
+			TextColor3 = C.sub,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, parent)
+	end
+
+	-- head sink toggle
+	local r1 = rowFrame(headSinkOn)
+	rowText(r1, "Head Sink", "Drops your head into your body (R6 + R15)")
+	local toggle = button(r1, headSinkOn and "ON" or "OFF", UDim2.fromOffset(52, 26),
+		UDim2.new(1, -60, 0.5, -13), headSinkOn and C.good or C.bg)
+	toggle.Font = Enum.Font.GothamBold
+	toggle.MouseButton1Click:Connect(function()
+		if headSinkOn then
+			headSinkOn = false
+			stopHeadSink()
+			setStatus("Head sink off")
+		else
+			local ok = startHeadSink()
+			if ok then
+				headSinkOn = true
+				setStatus("Head sink on (" .. headRigLabel .. " joint, " .. string.format("%.1f", headSinkDepth) .. " studs)", C.good)
+			else
+				setStatus("Couldn't find a Neck joint (see F9 for the joint list)", C.danger)
+			end
+		end
+		renderExtras()
+	end)
+
+	-- depth control
+	local r2 = rowFrame(false)
+	rowText(r2, "Depth", string.format("%.1f studs down  |  joint: %s", headSinkDepth, headRigLabel))
+	local minus = button(r2, "-", UDim2.fromOffset(26, 26), UDim2.new(1, -64, 0.5, -13), C.bg)
+	local plus = button(r2, "+", UDim2.fromOffset(26, 26), UDim2.new(1, -34, 0.5, -13), C.bg)
+	minus.TextSize = 16
+	plus.TextSize = 16
+	minus.MouseButton1Click:Connect(function()
+		headDepthSet = true
+		headSinkDepth = math.max(0, math.floor((headSinkDepth - 0.1) * 10 + 0.5) / 10)
+		renderExtras()
+	end)
+	plus.MouseButton1Click:Connect(function()
+		headDepthSet = true
+		headSinkDepth = math.min(2, math.floor((headSinkDepth + 0.1) * 10 + 0.5) / 10)
+		renderExtras()
+	end)
+
+	make("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 44),
+		BackgroundTransparency = 1,
+		Text = "Tip: if your friend can't see the head sink, tell me. Joint tweaks may only show on your own screen.",
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextColor3 = C.sub,
+		TextWrapped = true,
+	}, listFrame)
+end
+
+refresh = function()
+	if activeTab == "Mix" then
+		renderMix()
+	elseif activeTab == "Extras" then
+		renderExtras()
+	else
+		renderEntries(currentEntries)
+	end
+end
+
+------------------------------------------------------------
+-- CATALOG LOADING + PAGING
+------------------------------------------------------------
+local pageHistory = {}
+local currentPageIndex = 0
+local currentPagesObject = nil
+local loadToken = 0
+
+local function toEntries(items)
+	local kind = (activeTab == "Packs") and "Pack" or "Emote"
+	local entries = {}
+	for _, it in ipairs(items) do
+		table.insert(entries, { Name = it.Name, Id = it.Id, Kind = kind })
+	end
+	return entries
+end
+
+local function loadCatalog(keyword)
+	loadToken += 1
+	local myToken = loadToken
+	local tab = activeTab
+	setStatus("Loading " .. tab .. "...")
+
+	local params = CatalogSearchParams.new()
+	if tab == "Emotes" then
+		params.AssetTypes = { Enum.AvatarAssetType.EmoteAnimation }
+	else
+		params.BundleTypes = { Enum.BundleType.Animations }
+	end
+	if keyword and keyword ~= "" then
+		params.SearchKeyword = keyword
+	end
+
+	local ok, pages = pcall(function()
+		return AvatarEditorService:SearchCatalogAsync(params)
+	end)
+	if myToken ~= loadToken then return end
+
+	if not ok or not pages then
+		setStatus("Catalog search failed", C.danger)
+		currentEntries = {}
+		renderEntries(currentEntries)
+		return
+	end
+
+	table.clear(pageHistory)
+	currentPagesObject = pages
+	local entries = toEntries(pages:GetCurrentPage())
+	table.insert(pageHistory, entries)
+	currentPageIndex = 1
+	currentEntries = entries
+
+	local label = tab
+	if keyword and keyword ~= "" then
+		label = tab .. ' "' .. keyword .. '"'
+	end
+	setStatus(label .. " (page 1)")
+	renderEntries(entries)
+end
+
+showFavs = function(filter)
+	filter = string.lower(filter or "")
+	local entries = {}
+	for _, f in ipairs(favorites) do
+		if filter == "" or string.find(string.lower(tostring(f.Name)), filter, 1, true) then
+			table.insert(entries, { Name = f.Name, Id = f.Id, Kind = f.Kind })
+		end
+	end
+	currentEntries = entries
+	setStatus("Favorites (" .. #entries .. ")")
+	renderEntries(entries)
+end
+
+local function isCatalogTab()
+	return activeTab == "Emotes" or activeTab == "Packs"
+end
+
+prevBtn.MouseButton1Click:Connect(function()
+	if not isCatalogTab() then return end
+	if currentPageIndex > 1 then
+		currentPageIndex -= 1
+		currentEntries = pageHistory[currentPageIndex]
+		setStatus(activeTab .. " (page " .. currentPageIndex .. ")")
+		renderEntries(currentEntries)
+	end
+end)
+
+nextBtn.MouseButton1Click:Connect(function()
+	if not isCatalogTab() then return end
+	if currentPageIndex < #pageHistory then
+		currentPageIndex += 1
+		currentEntries = pageHistory[currentPageIndex]
+		setStatus(activeTab .. " (page " .. currentPageIndex .. ")")
+		renderEntries(currentEntries)
+		return
+	end
+
+	if currentPagesObject and not currentPagesObject.IsFinished then
+		local tab = activeTab
+		local token = loadToken
+		local ok = pcall(function()
+			currentPagesObject:AdvanceToNextPageAsync()
+		end)
+		if ok and token == loadToken and tab == activeTab then
+			local entries = toEntries(currentPagesObject:GetCurrentPage())
+			table.insert(pageHistory, entries)
+			currentPageIndex = #pageHistory
+			currentEntries = entries
+			setStatus(activeTab .. " (page " .. currentPageIndex .. ")")
+			renderEntries(entries)
+		end
+	end
+end)
+
+------------------------------------------------------------
+-- TABS / LAYOUT / CHIPS
+------------------------------------------------------------
+local function updateTabVisuals()
+	for name, b in pairs(tabButtons) do
+		local on = (name == activeTab)
+		setBase(b, on and C.accent or C.row)
+		b.TextColor3 = on and Color3.new(1, 1, 1) or C.sub
+	end
+end
+
+local function updateChips()
+	for slot, b in pairs(chipButtons) do
+		local on = (slot == targetSlot)
+		setBase(b, on and C.accent or C.row)
+		b.TextColor3 = on and Color3.new(1, 1, 1) or C.sub
+	end
+end
+
+local function updateLayout()
+	local catalog = isCatalogTab()
+	local showChips = (activeTab == "Packs" or activeTab == "Favs")
+
+	searchRow.Visible = activeTab ~= "Mix" and activeTab ~= "Extras"
+	chipsFrame.Visible = showChips
+
+	local top = 74
+	if activeTab == "Mix" or activeTab == "Extras" then
+		top = 40
+	elseif showChips then
+		top = 102
+	end
+	listFrame.Position = UDim2.fromOffset(8, top)
+	listFrame.Size = UDim2.new(1, -16, 0, 442 - top)
+
+	prevBtn.TextTransparency = catalog and 0 or 0.6
+	nextBtn.TextTransparency = catalog and 0 or 0.6
+
+	if activeTab == "Emotes" then
+		searchBox.PlaceholderText = "Search emotes..."
+	elseif activeTab == "Packs" then
+		searchBox.PlaceholderText = "Search animation packs..."
+	else
+		searchBox.PlaceholderText = "Filter favorites..."
+	end
+end
+
+local function setTab(name)
+	activeTab = name
+	currentSearch = ""
+	searchBox.Text = ""
+	updateTabVisuals()
+	updateLayout()
+	updateChips()
+
+	if name == "Emotes" or name == "Packs" then
+		loadCatalog("")
+	elseif name == "Favs" then
+		showFavs("")
+	elseif name == "Mix" then
+		setStatus("Current mix")
+		renderMix()
+	else
+		setStatus("Extras")
+		renderExtras()
+	end
+end
+
+for name, b in pairs(tabButtons) do
+	b.MouseButton1Click:Connect(function()
+		setTab(name)
+	end)
+end
+
+for slot, b in pairs(chipButtons) do
+	b.MouseButton1Click:Connect(function()
+		targetSlot = slot
+		updateChips()
+		if slot == "all" then
+			setStatus("Packs apply to ALL slots")
+		else
+			setStatus("Next pack click only sets: " .. SLOT_LABEL[slot])
+		end
+	end)
+end
+
+local function runSearch()
+	currentSearch = searchBox.Text
+	if isCatalogTab() then
+		loadCatalog(currentSearch)
+	elseif activeTab == "Favs" then
+		showFavs(currentSearch)
+	end
+end
+
+goBtn.MouseButton1Click:Connect(runSearch)
+searchBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed then runSearch() end
+end)
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	if activeTab == "Favs" then
+		currentSearch = searchBox.Text
+		showFavs(currentSearch)
+	end
+end)
+
+------------------------------------------------------------
+-- STOP / RESET / WINDOW CONTROLS
+------------------------------------------------------------
+stopBtn.MouseButton1Click:Connect(function()
+	stopEmote()
+	setStatus("Emote stopped")
+	refresh()
+end)
+
+resetBtn.MouseButton1Click:Connect(function()
+	stopEmote()
+	stopPack()
+	table.clear(packIds)
+	table.clear(packNames)
+	table.clear(packSrc)
+	headSinkOn = false
+	stopHeadSink()
+	setStatus("Reset: back to default animations", C.good)
+	refresh()
+end)
+
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	window.Size = minimized and UDim2.fromOffset(W, 34) or UDim2.fromOffset(W, H)
+	minBtn.Text = minimized and "+" or "–"
+end)
+
+local function setWindowVisible(v)
+	window.Visible = v
+	opener.Visible = not v
+end
+
+closeBtn.MouseButton1Click:Connect(function()
+	setWindowVisible(false)
+end)
+opener.MouseButton1Click:Connect(function()
+	setWindowVisible(true)
+end)
+
+connect(UserInputService.InputBegan, function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		setWindowVisible(not window.Visible)
+	end
+end)
+
+------------------------------------------------------------
+-- INIT
+------------------------------------------------------------
+loadFavs()
+
+if player.Character then
+	task.spawn(bindCharacter, player.Character)
+end
+connect(player.CharacterAdded, bindCharacter)
+
+setTab("Emotes")
+
+ENV.CatalogHubCleanup = function()
+	for _, c in ipairs(connections) do
+		pcall(function() c:Disconnect() end)
+	end
+	pcall(stopEmote)
+	pcall(stopPack)
+	pcall(stopHeadSink)
+	pcall(function() gui:Destroy() end)
+end
